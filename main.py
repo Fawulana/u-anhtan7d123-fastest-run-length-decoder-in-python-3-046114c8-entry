@@ -1,30 +1,18 @@
-"""Fastest run-length decoder.
-
-Reads the single input file in MAKEFUN_INPUT_DIR (default /input),
-decodes its one line of letter/count pairs (e.g. a3b2c1 -> aaabbc),
-and writes the decoded string plus one LF to the matching .out file
-in MAKEFUN_OUTPUT_DIR (default /output).
-
-Speed notes, from benchmarking the alternatives (re.findall, regex
-split, str.translate + split with map(int) / a count dict, character
-loops, list-of-runs + join, BytesIO):
-- No re import: loading it costs more than decoding a whole test.
-- One pass over the raw bytes inside a function, so every variable
-  is a fast local; the same loop at module level pays a global
-  lookup per byte and is roughly twice as slow.
-- Runs are appended to a bytearray with +=, which beats collecting
-  runs in a list and joining, and beats a preallocated buffer.
-- A trailing sentinel letter flushes the last run inside the loop,
-  so the letter branch needs no "is a run pending" check.
-- Digit values come from a precomputed table indexed by byte.
-- os.read/os.write on raw file descriptors avoid buffered-IO object
-  setup; one read of 1 MiB always covers the input (at most 100,000
-  pairs of at most 8 bytes each).
-- Short inputs (few pairs, possibly one huge count) write each run
-  straight to the file, skipping the output-buffer copy.
+"""Run-length decoder: reads the one file in MAKEFUN_INPUT_DIR
+(default /input), decodes its letter/count pairs (a3b2c1 -> aaabbc),
+writes the result plus one LF to MAKEFUN_OUTPUT_DIR (default /output).
+Large inputs: byte loop over digits translated to values 0-9 in C,
+short runs from a prebuilt table (split/map pipelines allocate per
+pair and lose in a fresh interpreter). Short inputs write runs
+directly. Raw os.read/os.write.
 """
-
 from os import environ, listdir, open as fd_open, read, write
+
+# Byte value -> one-byte bytes, for a-z.
+SINGLE = (b"",) * 97 + (b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h",
+                        b"i", b"j", b"k", b"l", b"m", b"n", b"o", b"p",
+                        b"q", b"r", b"s", b"t", b"u", b"v", b"w", b"x",
+                        b"y", b"z")
 
 
 def main():
@@ -32,19 +20,13 @@ def main():
     out_dir = environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = listdir(in_dir)[0]
     data = read(fd_open(in_dir + "/" + name, 0), 1048576)  # O_RDONLY
-    # O_WRONLY | O_CREAT | O_TRUNC
-    fd = fd_open(out_dir + "/" + name[:-3] + ".out", 577, 0o644)
-
-    single = [bytes([i]) for i in range(256)]  # byte value -> 1-byte bytes
-    digit = [i - 48 for i in range(256)]  # byte value -> digit value
+    fd = fd_open(out_dir + "/" + name[:-3] + ".out", 577, 0o644)  # WRONLY|CREAT|TRUNC
+    single = SINGLE
     n = 0  # count of the current run, built digit by digit
-    # The input is one valid line with at least one pair, so data[0]
-    # is always the first run's letter.
-    letter = data[0]
-
+    letter = data[0]  # valid input: first byte is the first letter
     if len(data) < 65:
-        # Few pairs: write each run directly instead of buffering it.
-        for b in data[1:] + b"a":  # sentinel letter flushes the last run
+        # Few pairs: write each run directly instead of buffering.
+        for b in data[1:]:
             if b > 96:  # a letter starts the next run
                 run = single[letter] * n
                 done = write(fd, run)
@@ -52,23 +34,35 @@ def main():
                     done += write(fd, memoryview(run)[done:])
                 letter = b
                 n = 0
-            elif b > 47:  # a digit extends the current count
-                n = n * 10 + digit[b]
-            # the trailing LF (10) matches neither branch and is skipped
+            elif b > 47:  # a digit extends the count; LF matches neither
+                n = n * 10 + b - 48
+        run = single[letter] * n
+        done = write(fd, run)
+        while done < len(run):
+            done += write(fd, memoryview(run)[done:])
         write(fd, b"\n")
         return
-
     out = bytearray()
-    for b in data[1:] + b"a":  # sentinel letter flushes the last run
-        if b > 96:  # a letter starts the next run
-            out += single[letter] * n
+    # Digits translated to values in C (LF stays 10 and is
+    # skipped); runs[letter][n] is the run for counts up to 16.
+    runs = [[]] * 97 + [[c * k for k in range(17)] for c in single[97:]]
+    table = bytes.maketrans(
+        b"0123456789", b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09")
+    for b in data.translate(table):
+        if b > 96:
+            if n < 17:
+                out += runs[letter][n]
+            else:
+                out += single[letter] * n
             letter = b
             n = 0
-        elif b > 47:  # a digit extends the current count
-            n = n * 10 + digit[b]
-        # the trailing LF (10) matches neither branch and is skipped
+        elif b < 10:
+            n = n * 10 + b
+    if n < 17:
+        out += runs[letter][n]
+    else:
+        out += single[letter] * n
     out += b"\n"
-
     done = write(fd, out)
     while done < len(out):
         done += write(fd, memoryview(out)[done:])
